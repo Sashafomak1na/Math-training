@@ -17,6 +17,8 @@ from socketserver import ThreadingMixIn
 
 
 def env(name, default=None, required=False):
+    # Все настройки читаем через одну функцию, чтобы обязательные переменные
+    # проверялись одинаково при старте приложения
     value = os.environ.get(name, default)
     if required and not value:
         raise RuntimeError(f"Missing required environment variable: {name}")
@@ -91,6 +93,8 @@ def urlopen(request, timeout=60, skip_verify=False):
 
 @contextmanager
 def force_ipv4_dns():
+    # В некоторых окружениях API Яндекса резолвится в IPv6, но исходящие
+    # соединения по IPv6 недоступны. Подмену держим только на время запроса
     original_getaddrinfo = socket.getaddrinfo
 
     def ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
@@ -130,6 +134,8 @@ def ensure_event_counter_state(state):
     if current_version >= EVENT_COUNTER_STATE_VERSION:
         return
 
+    # Старые state-файлы не содержат счетчиков. Восстанавливаем их из
+    # сохраненных запусков, чтобы после обновления метрики не начинались с нуля
     for job_id, job_run in state.get("job_runs", {}).items():
         job_name = str(job_run.get("job_name") or "unknown")
         if job_name not in EVENT_JOB_NAMES:
@@ -164,6 +170,7 @@ def load_state():
 
 
 def save_state(state):
+    # Каталог может отсутствовать при первом запуске с новым volume
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     with open(STATE_FILE, "w", encoding="utf-8") as file_obj:
         json.dump(state, file_obj, ensure_ascii=False, indent=2, sort_keys=True)
@@ -173,6 +180,8 @@ def prune_state(state):
     cutoff = now_utc() - timedelta(days=STATE_RETENTION_DAYS)
     kept_sent_jobs = {}
 
+    # История нужна для дедупликации и метрик, но без очистки state-файл
+    # будет постоянно расти
     for job_id, sent_at in state.get("sent_jobs", {}).items():
         try:
             sent_at_dt = parse_time(sent_at)
@@ -197,7 +206,8 @@ def prune_state(state):
         except Exception:
             updated_at_dt = None
         if updated_at_dt and updated_at_dt >= cutoff:
-           
+            # Внутри pipeline оставляем только те job, которые пережили
+            # очистку общей истории запусков
             pipeline["jobs"] = {
                 job_name: job_run
                 for job_name, job_run in pipeline.get("jobs", {}).items()
@@ -236,6 +246,7 @@ def build_message(payload):
     commit_sha = payload.get("commit_sha") or ""
 
     if not pipeline_url and pipeline_id and gitlab_url:
+        # Не все webhook-источники передают готовую ссылку на pipeline
         pipeline_url = f"{gitlab_url}/{project_path}/-/pipelines/{pipeline_id}"
 
     lines = [
@@ -290,6 +301,8 @@ def save_job_run(state, payload):
 
     state["job_runs"][job_id] = job_run
 
+    # Дополнительно группируем запуски по pipeline: это упрощает агрегацию
+    # связанных security job без повторного обхода всей истории
     key = pipeline_key(job_run)
     pipeline = state["pipelines"].setdefault(
         key,
@@ -332,6 +345,8 @@ def record_unique_job_event(state, job_run):
     if job_id in state["counted_job_ids"]:
         return False
 
+    # Отдельный список job_id защищает counter от повторной доставки одного
+    # и того же webhook со стороны GitLab
     by_code = state["job_event_counters"].setdefault(job_name, {})
     by_code[exit_code] = int(by_code.get(exit_code, 0)) + 1
     state["counted_job_ids"][job_id] = (
@@ -351,6 +366,8 @@ def should_send_gitlab_notification(job_run):
     try:
         exit_code = int(str(raw_exit_code).strip())
     except (TypeError, ValueError):
+        # Неизвестный код считаем ошибкой: лучше отправить лишнее уведомление,
+        # чем молча пропустить потенциальный инцидент
         return True
 
     if job_name == "ptai-aisa" and exit_code in {6, 31}:
@@ -404,6 +421,8 @@ def build_metrics(state):
 
     for job_name in EVENT_JOB_NAMES:
         by_code = event_counters.get(job_name, {})
+        # Экспортируем нули для всего диапазона exit code, чтобы серии были
+        # доступны в Prometheus еще до появления первого события
         codes = standard_codes | {str(code) for code in by_code}
 
         for exit_code in sorted(
@@ -510,6 +529,8 @@ def parse_grafana_values(raw_value):
     if isinstance(raw_value, dict):
         data = raw_value
     else:
+        # Grafana может прислать __values__ как объект или как JSON-строку —
+        # поддерживаем оба варианта webhook payload
         try:
             data = json.loads(str(raw_value))
         except (json.JSONDecodeError, TypeError, ValueError):
@@ -694,6 +715,8 @@ def grafana_alert_fingerprint(alert, payload=None):
     if fingerprint:
         return str(fingerprint)
 
+    # В старых шаблонах fingerprint отсутствует, поэтому собираем стабильный
+    # ключ только из labels, которые не меняются вместе со значением метрики
     labels = normalize_grafana_mapping(alert.get("labels"))
     stable_label_keys = (
         "alertname",
@@ -727,6 +750,8 @@ def should_send_grafana_alert(state, alert, payload=None):
     previous = state.get("grafana_alerts", {}).get(fingerprint)
 
     if previous and previous.get("delivery_pending"):
+        # Пока предыдущая отправка выполняется в фоне, повторный webhook
+        # не должен поставить в очередь такой же alert
         return False, fingerprint
 
     if not previous:
@@ -760,6 +785,8 @@ def mark_grafana_alert_sent(state, fingerprint, alert):
 
 
 def reserve_grafana_alert_delivery(state, fingerprint, alert):
+    # Резервируем fingerprint до запуска фонового потока, иначе два соседних
+    # запроса могут одновременно пройти проверку на дубликат
     state.setdefault("grafana_alerts", {})[fingerprint] = {
         "status": str(alert.get("status") or "firing").lower(),
         "sent_at": now_utc().isoformat(),
@@ -815,10 +842,13 @@ def send_to_yandex(text):
                     return
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", errors="replace")
+            # HTTP-ошибки обычно не исправляются повтором с теми же данными
             raise RuntimeError(
                 f"Yandex API HTTP {error.code}: {body or error.reason}"
             ) from error
         except urllib.error.URLError as error:
+            # Сетевые ошибки считаем временными и повторяем с фиксированной
+            # задержкой, заданной через окружение
             last_error = error
             print(
                 f"[WARN] Yandex send attempt {attempt}/{YANDEX_SEND_RETRIES} failed: "
@@ -838,6 +868,8 @@ def deliver_grafana_alert(payload, alert, fingerprint):
         print(f"[ERROR] Grafana alert send failed fingerprint={fingerprint}: {error}")
         with STATE_LOCK:
             state = load_state()
+            # После неуспешной отправки снимаем резерв, чтобы следующий webhook
+            # мог повторить доставку
             clear_grafana_alert_reservation(state, fingerprint)
             save_state(state)
         return
@@ -860,6 +892,8 @@ def handle_notify(payload):
         raise ValueError("job_id is required")
 
     with STATE_LOCK:
+        # Проверка дубликата и запись sent_jobs выполняются под одним lock,
+        # иначе параллельные webhook могут отправить два уведомления
         state = load_state()
         prune_state(state)
         job_run = save_job_run(state, payload)
@@ -940,6 +974,8 @@ def handle_grafana(payload):
             reserve_grafana_alert_delivery(state, fingerprint, alert)
         save_state(state)
 
+    # Сетевой вызов не держит STATE_LOCK: пока Яндекс отвечает, остальные
+    # webhook и endpoint метрик продолжают обслуживаться
     for alert, fingerprint in pending:
         if GRAFANA_ASYNC_DELIVERY:
             threading.Thread(
@@ -965,6 +1001,7 @@ def handle_grafana(payload):
 
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    # Потоки не должны блокировать завершение процесса при остановке сервиса
     daemon_threads = True
 
 
@@ -999,6 +1036,8 @@ class NotifyHandler(BaseHTTPRequestHandler):
     def _check_token(self):
         token = self.headers.get("X-Webhook-Token", "")
         if not token:
+            # Authorization оставлен как запасной вариант для клиентов,
+            # которым неудобно передавать отдельный X-Webhook-Token
             auth_header = self.headers.get("Authorization", "")
             auth_parts = auth_header.split(" ", 1)
             if len(auth_parts) == 2:
