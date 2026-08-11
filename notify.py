@@ -17,8 +17,6 @@ from socketserver import ThreadingMixIn
 
 
 def env(name, default=None, required=False):
-    # Все настройки читаем через одну функцию, чтобы обязательные переменные
-    # проверялись одинаково при старте приложения
     value = os.environ.get(name, default)
     if required and not value:
         raise RuntimeError(f"Missing required environment variable: {name}")
