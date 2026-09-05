@@ -1,0 +1,14 @@
+{
+  "name": "math-train",
+  "install": "npm ci",
+  "terminals": [
+    {
+      "name": "vite-dev",
+      "command": "npm run dev -- --host 0.0.0.0 --port 5173",
+      "description": "Vite dev server for the Vue 3 app. Serves the app on 0.0.0.0:5173 with hot-reload."
+    }
+  ],
+  "ports": [
+    { "name": "vite", "port": 5173 }
+  ]
+}
